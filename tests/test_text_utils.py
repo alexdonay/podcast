@@ -1,6 +1,10 @@
 import unittest
 
-from podcast_generator.text_utils import split_dialogue_into_batches, split_into_batches
+from podcast_generator.text_utils import (
+    DialogueStreamParser,
+    split_dialogue_into_batches,
+    split_into_batches,
+)
 
 
 class SplitIntoBatchesTests(unittest.TestCase):
@@ -35,6 +39,30 @@ class SplitIntoBatchesTests(unittest.TestCase):
     def test_dialogue_requires_both_speakers(self):
         with self.assertRaisesRegex(ValueError, "MULHER.*HOMEM"):
             split_dialogue_into_batches("[MULHER]: Só uma voz falando.")
+
+    def test_stream_parser_rejects_an_incomplete_last_turn(self):
+        parser = DialogueStreamParser()
+        parser.feed("[MULHER]: Oi!\n[HOMEM]: Olá, eu estava dizendo Vyg")
+        with self.assertRaisesRegex(ValueError, "incompleta"):
+            parser.finish()
+
+    def test_stream_parser_emits_completed_turn_before_script_ends(self):
+        parser = DialogueStreamParser(max_chars=300)
+        first_turn = parser.feed("[MULHER]: Primeira fala completa.\n")
+        self.assertEqual(first_turn, [])
+
+        first_turn = parser.feed("[HOMEM]:")
+        self.assertEqual(
+            [(batch.speaker, batch.text) for batch in first_turn],
+            [("MULHER", "Primeira fala completa.")],
+        )
+
+        final_turn = parser.feed(" Segunda fala completa.")
+        self.assertEqual(final_turn, [])
+        self.assertEqual(
+            [(batch.speaker, batch.text) for batch in parser.finish()],
+            [("HOMEM", "Segunda fala completa.")],
+        )
 
 
 if __name__ == "__main__":

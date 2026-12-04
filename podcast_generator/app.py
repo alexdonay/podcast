@@ -6,10 +6,15 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from pathlib import Path
+from dataclasses import replace
+
+import requests
 
 from .config import Settings
 from .logging_config import configure_logging
 from .pipeline import generate_podcast
+from .settings_dialog import SettingsDialog
+from .settings_store import SettingsStore
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +25,9 @@ class PodcastApp:
         self.root.title("Gerador de Podcast a partir de PDF")
         self.root.geometry("900x760")
         self.root.minsize(720, 600)
+        self.settings_store = SettingsStore()
         self.settings = Settings.from_env()
+        self.settings_dialog: SettingsDialog | None = None
         self.pdf_path: Path | None = None
         self.events: queue.Queue[tuple[str, object]] = queue.Queue()
         self.audio_files: list[Path] = []
@@ -28,12 +35,33 @@ class PodcastApp:
         self.log_view.configure(state="normal")
         self.log_view.insert(tk.END, "Logs da geração aparecerão aqui.\n")
         self.log_view.configure(state="disabled")
-        configure_logging(self.settings.output_dir / "podcast-generator.log", self.events)
+        log_path = self.settings.output_dir / "podcast-generator.log"
+        configure_logging(log_path, self.events)
+        storage_error: str | None = None
+        try:
+            self.settings = self.settings_store.load(self.settings)
+        except Exception as exc:
+            logger.exception("Não foi possível carregar as configurações seguras do sistema")
+            storage_error = str(exc)
+        if self.settings.output_dir / "podcast-generator.log" != log_path:
+            configure_logging(self.settings.output_dir / "podcast-generator.log", self.events)
         logger.info("Aplicativo iniciado; arquivo de log: %s", self.settings.output_dir / "podcast-generator.log")
+        if storage_error:
+            self.status_var.set(f"Falha ao carregar o cofre de credenciais: {storage_error}")
+        elif not self.settings.nvidia_api_key:
+            self.status_var.set("Configure a chave NVIDIA no menu Configurações.")
+        else:
+            self.status_var.set("Pronto para gerar podcast.")
         self._load_history()
         self.root.after(100, self._process_events)
 
     def _build_ui(self) -> None:
+        menubar = tk.Menu(self.root)
+        settings_menu = tk.Menu(menubar, tearoff=False)
+        settings_menu.add_command(label="API e preferências…", command=self._open_settings)
+        menubar.add_cascade(label="Configurações", menu=settings_menu)
+        self.root.configure(menu=menubar)
+
         container = ttk.Frame(self.root, padding=20)
         container.pack(fill="both", expand=True)
         ttk.Label(container, text="PDF para Podcast", font=("TkDefaultFont", 20, "bold")).pack(anchor="w")
@@ -138,6 +166,13 @@ class PodcastApp:
                 elif kind == "playback_started":
                     self.status_var.set("Pré-buffer pronto. Reprodução automática iniciada enquanto os lotes restantes são gerados.")
                     logger.info("Pré-buffer pronto; reprodução automática iniciada.")
+                elif kind == "settings_test":
+                    succeeded, message = value
+                    self.status_var.set(str(message))
+                    if succeeded:
+                        messagebox.showinfo("Teste da API NVIDIA", str(message), parent=self.root)
+                    else:
+                        messagebox.showerror("Teste da API NVIDIA", str(message), parent=self.root)
                 elif kind == "success":
                     self.progress.stop()
                     self.generate_button.configure(state="normal")
@@ -155,6 +190,69 @@ class PodcastApp:
         except queue.Empty:
             pass
         self.root.after(100, self._process_events)
+
+    def _open_settings(self) -> None:
+        if self.settings_dialog and self.settings_dialog.winfo_exists():
+            self.settings_dialog.lift()
+            return
+        self.settings_dialog = SettingsDialog(
+            self.root,
+            self.settings,
+            on_save=self._save_settings,
+            on_test=self._test_api_connection,
+        )
+
+    def _save_settings(self, new_settings: Settings, api_key: str) -> None:
+        self.settings_store.save(new_settings, api_key)
+        self.settings = self.settings_store.load(replace(new_settings, nvidia_api_key=""))
+        configure_logging(self.settings.output_dir / "podcast-generator.log", self.events)
+        logger.info("Configurações atualizadas pela janela do aplicativo")
+        self.status_var.set("Configurações salvas. Pronto para gerar podcast.")
+        self._load_history()
+        if self.settings_dialog and self.settings_dialog.winfo_exists():
+            self.settings_dialog.destroy()
+        self.settings_dialog = None
+
+    def _test_api_connection(self, api_key: str, base_url: str) -> None:
+        credential = api_key or self.settings.nvidia_api_key
+        if not credential:
+            messagebox.showwarning(
+                "Chave necessária",
+                "Digite a chave da API NVIDIA antes de testar a conexão.",
+                parent=self.settings_dialog or self.root,
+            )
+            return
+        self.status_var.set("Testando conexão com a API NVIDIA…")
+        threading.Thread(
+            target=self._test_api_worker,
+            args=(credential, base_url),
+            name="nvidia-api-test",
+            daemon=True,
+        ).start()
+
+    def _test_api_worker(self, api_key: str, base_url: str) -> None:
+        try:
+            response = requests.get(
+                f"{base_url.rstrip('/')}/models",
+                headers={"Authorization": f"Bearer {api_key}"},
+                timeout=(10, 25),
+            )
+            if response.status_code == 401:
+                raise RuntimeError("A NVIDIA recusou a chave. Confira se ela está correta e ativa.")
+            if response.status_code == 403:
+                raise RuntimeError("A chave foi reconhecida, mas não tem permissão para consultar a API.")
+            response.raise_for_status()
+            model_count = len(response.json().get("data", []))
+            message = (
+                f"Conexão OK. A NVIDIA aceitou a chave e listou {model_count} modelos. "
+                "O acesso ao modelo selecionado pode depender das permissões da conta."
+            )
+            logger.info("Teste de conexão NVIDIA concluído com sucesso (%d modelos listados)", model_count)
+            self.events.put(("settings_test", (True, message)))
+        except (requests.RequestException, ValueError, RuntimeError) as exc:
+            message = f"Não foi possível validar a API NVIDIA: {exc}"
+            logger.warning("Teste de conexão NVIDIA falhou: %s", exc)
+            self.events.put(("settings_test", (False, message)))
 
     def _load_history(self) -> None:
         self.settings.output_dir.mkdir(parents=True, exist_ok=True)

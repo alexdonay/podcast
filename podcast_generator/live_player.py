@@ -26,14 +26,16 @@ class LiveAudioPlayer:
 
     def add(self, segment: AudioSegment) -> None:
         normalized = segment.set_frame_rate(24000).set_channels(1).set_sample_width(2)
-        pcm_data = normalized.raw_data
+        self.add_pcm(normalized.raw_data)
+
+    def add_pcm(self, pcm_data: bytes, sample_rate: int = 24000) -> None:
         if not pcm_data:
             return
         with self._lock:
             if self._closed:
                 return
             self._queue.put(pcm_data)
-            self._buffered_seconds += len(normalized) / 1000
+            self._buffered_seconds += len(pcm_data) / (sample_rate * 2)
             if not self._started and self._buffered_seconds >= self.buffer_seconds:
                 self._start_locked()
 

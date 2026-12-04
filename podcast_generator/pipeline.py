@@ -2,13 +2,15 @@ from datetime import datetime
 import json
 import logging
 from pathlib import Path
+from queue import Queue
 import re
+import threading
 
 from .audio_service import AudioService
 from .config import Settings
 from .nvidia_client import NvidiaClient
 from .pdf_service import extract_pdf_text
-from .text_utils import split_dialogue_into_batches
+from .text_utils import SpeechBatch
 
 logger = logging.getLogger(__name__)
 
@@ -34,12 +36,30 @@ def generate_podcast(
     source_text = extract_pdf_text(pdf_path, settings.ocr_language)
     logger.info("Extração concluída: %d caracteres", len(source_text))
     report("Gerando roteiro com a API NVIDIA...")
-    script = NvidiaClient(settings).create_podcast_script(source_text, progress=report)
-    logger.info("Roteiro recebido: %d caracteres", len(script))
-    batches = split_dialogue_into_batches(script, settings.batch_char_limit)
-    if not batches:
-        raise ValueError("A API NVIDIA retornou um roteiro sem conteúdo narrável.")
-    logger.info("Roteiro dividido em %d lotes de fala", len(batches))
+
+    speech_queue: Queue[SpeechBatch | BaseException | None] = Queue()
+    generation_result: dict[str, str | BaseException] = {}
+    cancel_generation = threading.Event()
+
+    def generate_script() -> None:
+        try:
+            generation_result["script"] = NvidiaClient(settings).create_podcast_script(
+                source_text,
+                progress=report,
+                on_speech_batch=lambda batch: speech_queue.put(batch),
+                cancel_event=cancel_generation,
+            )
+        except BaseException as exc:
+            generation_result["error"] = exc
+            speech_queue.put(exc)
+        finally:
+            speech_queue.put(None)
+
+    script_thread = threading.Thread(
+        target=generate_script,
+        name="podcast-script-stream",
+        daemon=True,
+    )
 
     settings.output_dir.mkdir(parents=True, exist_ok=True)
     stem = f"{_safe_name(pdf_path.stem)}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
@@ -47,12 +67,35 @@ def generate_podcast(
     script_path = settings.output_dir / f"{stem}.txt"
     metadata_path = settings.output_dir / f"{stem}.json"
 
-    report(f"Preparando reprodução e renderizando {len(batches)} lote(s) de voz...")
-    AudioService(settings, playback_error, playback_started).render(
-        batches,
-        audio_path,
-        progress=lambda done, total: report(f"Lote {done}/{total} renderizado; preparando o restante..."),
-    )
+    report("Streaming iniciado: roteiro, voz e reprodução em fluxo contínuo...")
+    script_thread.start()
+    try:
+        AudioService(settings, playback_error, playback_started).render_streaming(
+            speech_queue,
+            audio_path,
+            progress=lambda done, _total: report(
+                f"Streaming de voz: {done} fala(s) sintetizada(s)..."
+            ),
+        )
+    except Exception:
+        cancel_generation.set()
+        script_thread.join(timeout=settings.nvidia_read_timeout + 30)
+        raise
+    script_thread.join(timeout=settings.nvidia_read_timeout + 30)
+    if script_thread.is_alive():
+        cancel_generation.set()
+        raise RuntimeError("A geração do roteiro não encerrou após finalizar o áudio.")
+    if "error" in generation_result:
+        audio_path.unlink(missing_ok=True)
+        error = generation_result["error"]
+        if isinstance(error, BaseException):
+            raise error
+        raise RuntimeError(str(error))
+    script = generation_result.get("script")
+    if not isinstance(script, str) or not script:
+        audio_path.unlink(missing_ok=True)
+        raise RuntimeError("A NVIDIA encerrou o streaming sem retornar o roteiro completo.")
+    logger.info("Roteiro completo recebido: %d caracteres", len(script))
     script_path.write_text(script, encoding="utf-8")
     logger.info("Roteiro salvo em %s", script_path)
     metadata = {

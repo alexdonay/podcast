@@ -2,6 +2,7 @@ import asyncio
 import logging
 from io import BytesIO
 from pathlib import Path
+from queue import Queue
 from typing import Callable
 
 import edge_tts
@@ -43,6 +44,122 @@ class AudioService:
 
         combined.export(output_path, format="mp3", bitrate="128k")
         logger.info("Áudio completo salvo em %s (%d segundos)", output_path, len(combined) // 1000)
+
+    def render_streaming(
+        self,
+        speech_queue: Queue[SpeechBatch | BaseException | None],
+        output_path: Path,
+        progress=None,
+    ) -> None:
+        """Synthesize turns and decode/play/save audio continuously as it arrives."""
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        partial_path = output_path.with_name(f"{output_path.stem}.partial.mp3")
+        player = LiveAudioPlayer(
+            self.settings.autoplay_buffer_seconds,
+            self.on_playback_error,
+            self.on_playback_started,
+        )
+        try:
+            asyncio.run(self._render_streaming_queue(speech_queue, partial_path, player, progress))
+            if not partial_path.exists() or partial_path.stat().st_size == 0:
+                raise RuntimeError("O fluxo terminou sem produzir um arquivo MP3 válido.")
+            partial_path.replace(output_path)
+            logger.info("MP3 final salvo em %s", output_path)
+        except Exception:
+            partial_path.unlink(missing_ok=True)
+            raise
+        finally:
+            player.finish()
+
+    async def _render_streaming_queue(
+        self,
+        speech_queue: Queue[SpeechBatch | BaseException | None],
+        partial_path: Path,
+        player: LiveAudioPlayer,
+        progress,
+    ) -> None:
+        command = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "mp3", "-i", "pipe:0",
+            "-map", "0:a:0", "-ac", "1", "-ar", "24000",
+            "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1",
+            "-map", "0:a:0", "-c:a", "libmp3lame", "-b:a", "128k",
+            "-f", "mp3", str(partial_path),
+        ]
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+        except FileNotFoundError as exc:
+            raise RuntimeError("FFmpeg não está instalado ou não foi encontrado no PATH.") from exc
+
+        async def play_decoded_audio() -> None:
+            assert process.stdout is not None
+            while pcm_chunk := await process.stdout.read(8192):
+                player.add_pcm(pcm_chunk)
+
+        playback_task = asyncio.create_task(play_decoded_audio())
+        turn_count = 0
+        try:
+            while True:
+                item = await asyncio.to_thread(speech_queue.get)
+                if item is None:
+                    break
+                if isinstance(item, BaseException):
+                    raise item
+
+                turn_count += 1
+                voice = (
+                    self.settings.tts_female_voice
+                    if item.speaker == "MULHER"
+                    else self.settings.tts_male_voice
+                )
+                logger.info(
+                    "Streaming: síntese da fala %d (%s, %s, %d caracteres)",
+                    turn_count,
+                    item.speaker,
+                    voice,
+                    len(item.text),
+                )
+                try:
+                    communicate = edge_tts.Communicate(item.text, voice)
+                    async for chunk in communicate.stream():
+                        if chunk["type"] != "audio":
+                            continue
+                        assert process.stdin is not None
+                        process.stdin.write(chunk["data"])
+                        await process.stdin.drain()
+                except Exception as exc:
+                    logger.exception("Falha Edge TTS no streaming da fala %d", turn_count)
+                    raise RuntimeError(
+                        f"Falha na síntese Edge TTS da fala {turn_count}: {exc}"
+                    ) from exc
+
+                logger.info("Streaming: fala %d enviada ao decodificador", turn_count)
+                if progress:
+                    progress(turn_count, None)
+
+            assert process.stdin is not None
+            process.stdin.close()
+            await process.stdin.wait_closed()
+            return_code = await process.wait()
+            await playback_task
+            if return_code != 0:
+                raise RuntimeError(
+                    "FFmpeg encerrou com erro ao decodificar/salvar o fluxo de voz "
+                    f"(código {return_code}). Verifique o FFmpeg e os logs."
+                )
+            logger.info("Streaming finalizado: %d falas sintetizadas", turn_count)
+        except Exception:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+            if not playback_task.done():
+                playback_task.cancel()
+            raise
 
     async def _render_batches(
         self, batches: list[SpeechBatch], player: LiveAudioPlayer, progress

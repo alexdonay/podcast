@@ -20,6 +20,7 @@ class Settings:
     batch_char_limit: int
     ocr_language: str
     autoplay_buffer_seconds: float
+    nvidia_max_tokens: int = 5500
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -38,6 +39,10 @@ class Settings:
             nvidia_read_timeout = int(os.getenv("NVIDIA_READ_TIMEOUT", "600"))
         except ValueError:
             nvidia_read_timeout = 600
+        try:
+            nvidia_max_tokens = int(os.getenv("NVIDIA_MAX_TOKENS", "5500"))
+        except ValueError:
+            nvidia_max_tokens = 5500
 
         return cls(
             nvidia_api_key=os.getenv("NVIDIA_API_KEY", "").strip(),
@@ -46,6 +51,7 @@ class Settings:
                 "NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1"
             ).rstrip("/"),
             nvidia_read_timeout=max(120, min(nvidia_read_timeout, 1800)),
+            nvidia_max_tokens=max(1500, min(nvidia_max_tokens, 8000)),
             tts_female_voice=os.getenv(
                 "TTS_FEMALE_VOICE", os.getenv("TTS_VOICE", "pt-BR-FranciscaNeural")
             ).strip(),
