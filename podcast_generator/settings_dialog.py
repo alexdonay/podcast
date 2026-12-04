@@ -4,7 +4,8 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Callable
 
-from .config import Settings
+from .config import TTS_ENGINES, Settings
+from .kokoro_engine import KOKORO_VOICES
 
 
 class SettingsDialog(tk.Toplevel):
@@ -22,7 +23,7 @@ class SettingsDialog(tk.Toplevel):
         self.title("Configurações")
         self.transient(parent)
         self.resizable(False, False)
-        self.geometry("620x520")
+        self.geometry("620x660")
 
         frame = ttk.Frame(self, padding=18)
         frame.pack(fill="both", expand=True)
@@ -37,6 +38,10 @@ class SettingsDialog(tk.Toplevel):
         self.female_voice_var = tk.StringVar(value=settings.tts_female_voice)
         self.male_voice_var = tk.StringVar(value=settings.tts_male_voice)
         self.output_dir_var = tk.StringVar(value=str(settings.output_dir))
+        self.engine_var = tk.StringVar(value=settings.tts_engine)
+        self.kokoro_female_var = tk.StringVar(value=settings.kokoro_female_voice)
+        self.kokoro_male_var = tk.StringVar(value=settings.kokoro_male_voice)
+        self.kokoro_speed_var = tk.StringVar(value=str(settings.kokoro_speed))
 
         row = 1
         ttk.Label(frame, text="Chave API NVIDIA").grid(row=row, column=0, sticky="w", pady=5)
@@ -55,6 +60,29 @@ class SettingsDialog(tk.Toplevel):
         self._add_field(frame, row, "URL base NVIDIA", self.base_url_var)
         row += 1
         self._add_field(frame, row, "Tempo limite (s)", self.timeout_var)
+        row += 1
+        ttk.Label(frame, text="Motor de voz").grid(row=row, column=0, sticky="w", pady=5)
+        ttk.Combobox(
+            frame, textvariable=self.engine_var, values=TTS_ENGINES, state="readonly", width=46
+        ).grid(row=row, column=1, columnspan=2, sticky="ew", pady=5)
+        row += 1
+        ttk.Label(
+            frame,
+            text="kokoro: local, roda na CPU sem internet. edge: online, serviço da Microsoft.",
+            wraplength=560,
+        ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 8))
+        row += 1
+        kokoro_voices = tuple(KOKORO_VOICES)
+        for label, variable in (
+            ("Voz feminina Kokoro", self.kokoro_female_var),
+            ("Voz masculina Kokoro", self.kokoro_male_var),
+        ):
+            ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", pady=5)
+            ttk.Combobox(frame, textvariable=variable, values=kokoro_voices, width=46).grid(
+                row=row, column=1, columnspan=2, sticky="ew", pady=5
+            )
+            row += 1
+        self._add_field(frame, row, "Velocidade Kokoro", self.kokoro_speed_var)
         row += 1
         self._add_field(frame, row, "Voz feminina Edge TTS", self.female_voice_var)
         row += 1
@@ -115,6 +143,13 @@ class SettingsDialog(tk.Toplevel):
         if not 120 <= timeout <= 1800:
             raise ValueError("O tempo limite deve ficar entre 120 e 1800 segundos.")
 
+        try:
+            kokoro_speed = float(self.kokoro_speed_var.get().strip().replace(",", "."))
+        except ValueError as exc:
+            raise ValueError("A velocidade do Kokoro deve ser um número entre 0.5 e 2.0.") from exc
+        if not 0.5 <= kokoro_speed <= 2.0:
+            raise ValueError("A velocidade do Kokoro deve ficar entre 0.5 e 2.0.")
+
         output_dir = Path(output_value).expanduser()
         return replace(
             self.settings,
@@ -123,6 +158,10 @@ class SettingsDialog(tk.Toplevel):
             nvidia_read_timeout=timeout,
             tts_female_voice=self.female_voice_var.get().strip() or "pt-BR-FranciscaNeural",
             tts_male_voice=self.male_voice_var.get().strip() or "pt-BR-AntonioNeural",
+            tts_engine=self.engine_var.get().strip() or "kokoro",
+            kokoro_female_voice=self.kokoro_female_var.get().strip() or "pf_dora",
+            kokoro_male_voice=self.kokoro_male_var.get().strip() or "pm_alex",
+            kokoro_speed=kokoro_speed,
             output_dir=output_dir,
         )
 

@@ -8,11 +8,14 @@ from typing import Callable
 import edge_tts
 from pydub import AudioSegment
 
+from . import kokoro_engine
 from .config import Settings
 from .live_player import LiveAudioPlayer
 from .text_utils import SpeechBatch
 
 logger = logging.getLogger(__name__)
+
+SPEAKER_PAUSE_MS = 250
 
 
 class AudioService:
@@ -78,9 +81,16 @@ class AudioService:
         player: LiveAudioPlayer,
         progress,
     ) -> None:
+        use_kokoro = self.settings.tts_engine == "kokoro"
+        input_format = (
+            ["-f", "s16le", "-ar", str(kokoro_engine.KOKORO_SAMPLE_RATE), "-ac", "1"]
+            if use_kokoro
+            else ["-f", "mp3"]
+        )
+        engine_name = "Kokoro" if use_kokoro else "Edge TTS"
         command = [
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-            "-f", "mp3", "-i", "pipe:0",
+            *input_format, "-i", "pipe:0",
             "-map", "0:a:0", "-ac", "1", "-ar", "24000",
             "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1",
             "-map", "0:a:0", "-c:a", "libmp3lame", "-b:a", "128k",
@@ -103,6 +113,7 @@ class AudioService:
 
         playback_task = asyncio.create_task(play_decoded_audio())
         turn_count = 0
+        previous_speaker: str | None = None
         try:
             while True:
                 item = await asyncio.to_thread(speech_queue.get)
@@ -112,31 +123,41 @@ class AudioService:
                     raise item
 
                 turn_count += 1
-                voice = (
-                    self.settings.tts_female_voice
-                    if item.speaker == "MULHER"
-                    else self.settings.tts_male_voice
-                )
+                voice = self.settings.voice_for(item.speaker)
                 logger.info(
-                    "Streaming: síntese da fala %d (%s, %s, %d caracteres)",
+                    "Streaming: síntese da fala %d (%s, %s, %s, %d caracteres)",
                     turn_count,
+                    engine_name,
                     item.speaker,
                     voice,
                     len(item.text),
                 )
+                assert process.stdin is not None
                 try:
-                    communicate = edge_tts.Communicate(item.text, voice)
-                    async for chunk in communicate.stream():
-                        if chunk["type"] != "audio":
-                            continue
-                        assert process.stdin is not None
-                        process.stdin.write(chunk["data"])
+                    if use_kokoro:
+                        pcm = await asyncio.to_thread(
+                            kokoro_engine.synthesize_pcm,
+                            item.text,
+                            voice,
+                            self.settings.kokoro_speed,
+                        )
+                        if previous_speaker is not None and item.speaker != previous_speaker:
+                            pcm = kokoro_engine.silence_pcm(SPEAKER_PAUSE_MS) + pcm
+                        process.stdin.write(pcm)
                         await process.stdin.drain()
+                    else:
+                        communicate = edge_tts.Communicate(item.text, voice)
+                        async for chunk in communicate.stream():
+                            if chunk["type"] != "audio":
+                                continue
+                            process.stdin.write(chunk["data"])
+                            await process.stdin.drain()
                 except Exception as exc:
-                    logger.exception("Falha Edge TTS no streaming da fala %d", turn_count)
+                    logger.exception("Falha %s no streaming da fala %d", engine_name, turn_count)
                     raise RuntimeError(
-                        f"Falha na síntese Edge TTS da fala {turn_count}: {exc}"
+                        f"Falha na síntese {engine_name} da fala {turn_count}: {exc}"
                     ) from exc
+                previous_speaker = item.speaker
 
                 logger.info("Streaming: fala %d enviada ao decodificador", turn_count)
                 if progress:
@@ -168,11 +189,35 @@ class AudioService:
         previous_speaker: str | None = None
         for index, batch in enumerate(batches, start=1):
             audio_data = BytesIO()
-            voice = (
-                self.settings.tts_female_voice
-                if batch.speaker == "MULHER"
-                else self.settings.tts_male_voice
-            )
+            voice = self.settings.voice_for(batch.speaker)
+            if self.settings.tts_engine == "kokoro":
+                logger.info(
+                    "Lote %d/%d: sintetizando fala %s com Kokoro %s (%d caracteres)",
+                    index, len(batches), batch.speaker, voice, len(batch.text),
+                )
+                try:
+                    pcm = await asyncio.to_thread(
+                        kokoro_engine.synthesize_pcm, batch.text, voice, self.settings.kokoro_speed
+                    )
+                except Exception as exc:
+                    logger.exception("Falha Kokoro no lote %d/%d", index, len(batches))
+                    raise RuntimeError(f"Falha na síntese com Kokoro para o lote {index}: {exc}") from exc
+                segment = AudioSegment(
+                    data=pcm,
+                    sample_width=2,
+                    frame_rate=kokoro_engine.KOKORO_SAMPLE_RATE,
+                    channels=1,
+                )
+                if previous_speaker is not None and batch.speaker != previous_speaker:
+                    pause = AudioSegment.silent(duration=SPEAKER_PAUSE_MS, frame_rate=segment.frame_rate)
+                    combined += pause
+                    player.add(pause)
+                combined += segment
+                player.add(segment)
+                previous_speaker = batch.speaker
+                if progress:
+                    progress(index, len(batches))
+                continue
             logger.info(
                 "Lote %d/%d: sintetizando fala %s com %s (%d caracteres)",
                 index,
@@ -214,7 +259,7 @@ class AudioService:
                 logger.error("MP3 decodificado sem duração no lote %d/%d", index, len(batches))
                 raise RuntimeError(f"O lote {index} retornou áudio vazio.")
             if previous_speaker is not None and batch.speaker != previous_speaker:
-                pause = AudioSegment.silent(duration=250, frame_rate=segment.frame_rate)
+                pause = AudioSegment.silent(duration=SPEAKER_PAUSE_MS, frame_rate=segment.frame_rate)
                 combined += pause
                 player.add(pause)
             combined += segment

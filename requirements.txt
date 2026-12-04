@@ -8,3 +8,7 @@ keyring>=25,<27
 sounddevice>=0.5,<1
 numpy>=2,<3
 edge-tts>=7.0,<8
+# Voz local Kokoro. Para evitar baixar o torch com CUDA (~3 GB) em máquinas sem GPU NVIDIA,
+# instale antes: pip install torch --index-url https://download.pytorch.org/whl/cpu
+kokoro>=0.9.4,<1
+soundfile>=0.12,<1

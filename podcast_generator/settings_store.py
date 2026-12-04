@@ -8,7 +8,7 @@ import sys
 
 import keyring
 
-from .config import PROJECT_ROOT, Settings
+from .config import PROJECT_ROOT, Settings, normalize_engine
 
 KEYRING_SERVICE = "pdf-podcast-generator"
 KEYRING_USERNAME = "nvidia-api-key"
@@ -82,6 +82,10 @@ class SettingsStore:
             ),
             tts_female_voice=preferences.get("tts_female_voice", defaults.tts_female_voice),
             tts_male_voice=preferences.get("tts_male_voice", defaults.tts_male_voice),
+            tts_engine=normalize_engine(preferences.get("tts_engine", defaults.tts_engine)),
+            kokoro_female_voice=preferences.get("kokoro_female_voice", defaults.kokoro_female_voice),
+            kokoro_male_voice=preferences.get("kokoro_male_voice", defaults.kokoro_male_voice),
+            kokoro_speed=_bounded_float(preferences.get("kokoro_speed"), defaults.kokoro_speed, 0.5, 2.0),
             output_dir=output_dir,
         )
 
@@ -110,6 +114,10 @@ class SettingsStore:
             "nvidia_read_timeout": str(_bounded_int(settings.nvidia_read_timeout, 600, 120, 1800)),
             "tts_female_voice": settings.tts_female_voice.strip(),
             "tts_male_voice": settings.tts_male_voice.strip(),
+            "tts_engine": normalize_engine(settings.tts_engine),
+            "kokoro_female_voice": settings.kokoro_female_voice.strip(),
+            "kokoro_male_voice": settings.kokoro_male_voice.strip(),
+            "kokoro_speed": str(_bounded_float(settings.kokoro_speed, 1.0, 0.5, 2.0)),
             "output_dir": str(settings.output_dir),
         }
         connection = self._connect()
@@ -122,6 +130,14 @@ class SettingsStore:
                 )
         finally:
             connection.close()
+
+
+def _bounded_float(value: str | float | None, fallback: float, minimum: float, maximum: float) -> float:
+    try:
+        parsed = float(value) if value is not None else fallback
+    except (TypeError, ValueError):
+        parsed = fallback
+    return max(minimum, min(parsed, maximum))
 
 
 def _bounded_int(value: str | int | None, fallback: int, minimum: int, maximum: int) -> int:

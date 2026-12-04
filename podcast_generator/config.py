@@ -21,6 +21,10 @@ class Settings:
     ocr_language: str
     autoplay_buffer_seconds: float
     nvidia_max_tokens: int = 5500
+    tts_engine: str = "kokoro"
+    kokoro_female_voice: str = "pf_dora"
+    kokoro_male_voice: str = "pm_alex"
+    kokoro_speed: float = 1.0
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -44,6 +48,11 @@ class Settings:
         except ValueError:
             nvidia_max_tokens = 5500
 
+        try:
+            kokoro_speed = float(os.getenv("KOKORO_SPEED", "1.0"))
+        except ValueError:
+            kokoro_speed = 1.0
+
         return cls(
             nvidia_api_key=os.getenv("NVIDIA_API_KEY", "").strip(),
             nvidia_model=os.getenv("NVIDIA_MODEL", "mistralai/mistral-large-4-1t-a52b"),
@@ -60,4 +69,22 @@ class Settings:
             batch_char_limit=max(300, min(batch_char_limit, 5000)),
             ocr_language=os.getenv("OCR_LANGUAGE", "por+eng").strip() or "por+eng",
             autoplay_buffer_seconds=max(5.0, min(autoplay_buffer_seconds, 60.0)),
+            tts_engine=normalize_engine(os.getenv("TTS_ENGINE", "kokoro")),
+            kokoro_female_voice=os.getenv("KOKORO_FEMALE_VOICE", "pf_dora").strip() or "pf_dora",
+            kokoro_male_voice=os.getenv("KOKORO_MALE_VOICE", "pm_alex").strip() or "pm_alex",
+            kokoro_speed=max(0.5, min(kokoro_speed, 2.0)),
         )
+
+    def voice_for(self, speaker: str) -> str:
+        female = speaker == "MULHER"
+        if self.tts_engine == "kokoro":
+            return self.kokoro_female_voice if female else self.kokoro_male_voice
+        return self.tts_female_voice if female else self.tts_male_voice
+
+
+TTS_ENGINES = ("kokoro", "edge")
+
+
+def normalize_engine(value: str | None) -> str:
+    engine = (value or "").strip().lower()
+    return engine if engine in TTS_ENGINES else "kokoro"

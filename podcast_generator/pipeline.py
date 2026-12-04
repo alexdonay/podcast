@@ -67,15 +67,22 @@ def generate_podcast(
     script_path = settings.output_dir / f"{stem}.txt"
     metadata_path = settings.output_dir / f"{stem}.json"
 
+    synthesized_turns = 0
+
+    def report_turn(done: int, _total) -> None:
+        nonlocal synthesized_turns
+        synthesized_turns = done
+        report(f"Streaming de voz: {done} fala(s) sintetizada(s)...")
+
+    if settings.tts_engine == "kokoro":
+        report("Usando voz local Kokoro (o primeiro uso baixa o modelo, ~330 MB)...")
     report("Streaming iniciado: roteiro, voz e reprodução em fluxo contínuo...")
     script_thread.start()
     try:
         AudioService(settings, playback_error, playback_started).render_streaming(
             speech_queue,
             audio_path,
-            progress=lambda done, _total: report(
-                f"Streaming de voz: {done} fala(s) sintetizada(s)..."
-            ),
+            progress=report_turn,
         )
     except Exception:
         cancel_generation.set()
@@ -104,7 +111,8 @@ def generate_podcast(
         "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "audio_file": audio_path.name,
         "script_file": script_path.name,
-        "batches": len(batches),
+        "batches": synthesized_turns,
+        "tts_engine": settings.tts_engine,
     }
     metadata_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
     logger.info("Metadados salvos em %s", metadata_path)
