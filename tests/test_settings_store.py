@@ -67,6 +67,29 @@ class SettingsStoreTests(unittest.TestCase):
         self.assertEqual(loaded.nvidia_model, "persisted/model")
 
     @patch("podcast_generator.settings_store.keyring.set_password")
+    @patch("podcast_generator.settings_store.keyring.get_password", return_value=API_KEY)
+    @patch("podcast_generator.settings_store.keyring.get_keyring")
+    def test_persists_voice_engine_preferences(self, get_keyring, get_password, set_password):
+        get_keyring.return_value = self.backend
+        settings = make_settings()
+        self.store.save(
+            replace(
+                settings,
+                tts_engine="edge",
+                kokoro_female_voice="pf_dora",
+                kokoro_male_voice="pm_santa",
+                kokoro_speed=9.0,
+            ),
+            API_KEY,
+        )
+
+        loaded = self.store.load(settings)
+
+        self.assertEqual(loaded.tts_engine, "edge")
+        self.assertEqual(loaded.kokoro_male_voice, "pm_santa")
+        self.assertEqual(loaded.kokoro_speed, 2.0)
+
+    @patch("podcast_generator.settings_store.keyring.set_password")
     @patch("podcast_generator.settings_store.keyring.get_password", return_value=None)
     @patch("podcast_generator.settings_store.keyring.get_keyring")
     def test_migrates_legacy_environment_key_to_keyring(
